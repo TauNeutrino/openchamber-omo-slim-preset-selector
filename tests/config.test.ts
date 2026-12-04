@@ -4,6 +4,8 @@ import test from 'node:test';
 import {
   applyPresetToText,
   clearPresetFromText,
+  marketplaceAgentName,
+  marketplaceAgentsForPanel,
   orchestratorModel,
   parseConfigText,
   planPresetSwitch,
@@ -252,6 +254,37 @@ test('reads a preset that wraps its agent map in an agents key', () => {
   ]);
 });
 
+test('preserves inherited fixer model and agent-level variant', () => {
+  const raw = `{
+    "preset": "cost",
+    "presets": {
+      "common": {
+        "agents": { "fixer": { "skills": ["codegraph"] } }
+      },
+      "cost": {
+        "extends": "common",
+        "agents": {
+          "fixer": {
+            "model": [{ "id": "github-copilot/mai-code-2-flash", "variant": "xhigh" }],
+            "variant": "xhigh",
+            "skills": ["codegraph", "sharepoint-attachments"]
+          }
+        }
+      }
+    }
+  }`;
+  const result = resolvePresetView(layer('global', GLOBAL, raw), null);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  const fixer = result.view.agents.find((agent) => agent.agent === 'fixer');
+  assert.deepEqual(fixer, {
+    agent: 'fixer',
+    models: [{ model: 'github-copilot/mai-code-2-flash', variant: 'xhigh' }],
+    variant: 'xhigh',
+    skills: ['codegraph', 'sharepoint-attachments'],
+  });
+});
+
 test('reads fallback chains and per-entry variants', () => {
   const raw = `{
     "preset": "chain",
@@ -299,6 +332,52 @@ test('does not surface the marketplace block of a flat preset as an agent', () =
   assert.deepEqual(result.view.agents, [
     { agent: 'orchestrator', models: [{ model: 'opencode-go/glm-5.3' }] },
   ]);
+  assert.deepEqual(result.view.marketplaceAgents, ['alvin/validator']);
+});
+
+test('derives a slash-free marketplace agent name', () => {
+  assert.equal(marketplaceAgentName('alvin/validator'), 'validator');
+  assert.equal(marketplaceAgentName('  alvin / validator  '), 'validator');
+  assert.equal(marketplaceAgentName('malformed'), 'malformed');
+  assert.equal(marketplaceAgentName('one/two/three'), 'one/two/three');
+});
+
+test('marketplace activations become deduplicated ordinary panel rows', () => {
+  const raw = `{
+    "preset": "flat",
+    "presets": {
+      "flat": {
+        "agents": { "orchestrator": { "model": "opencode-go/glm-5.3" } },
+        "marketplace": { "agents": ["alvin/orchestrator", "alvin/validator", "other/validator", "alvin/researcher"] }
+      }
+    }
+  }`;
+  const result = resolvePresetView(layer('global', GLOBAL, raw), null);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(marketplaceAgentsForPanel(result.view), [
+    { agent: 'validator', models: [] },
+    { agent: 'researcher', models: [] },
+  ]);
+});
+
+test('normal view agents win duplicate runtime names without package metadata leaking', () => {
+  const raw = `{
+    "preset": "flat",
+    "presets": {
+      "flat": {
+        "agents": { "validator": { "model": "provider/normal" } },
+        "marketplace": { "agents": ["alvin/validator"] }
+      }
+    }
+  }`;
+  const result = resolvePresetView(layer('global', GLOBAL, raw), null);
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.deepEqual(marketplaceAgentsForPanel(result.view), []);
+  assert.equal(result.view.agents[0].agent, 'validator');
+  assert.equal(result.view.agents[0].source, undefined);
+  assert.equal(JSON.stringify(result.view.agents[0]).includes('alvin/validator'), false);
 });
 
 test('the project override wins and plans a project write', () => {

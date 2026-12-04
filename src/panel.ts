@@ -22,6 +22,7 @@ import {
   removeAgentFromText,
   resolvePresetView,
   sortedPresetNames,
+  marketplaceAgentsForPanel,
   type ParsedLayer,
   type PresetAgent,
   type PresetModelRef,
@@ -51,7 +52,7 @@ import {
   type AgentEditorDraft,
   type EditorWizard,
 } from './agent-editor.ts';
-import { countGlyph, emptyTurnStartTracker, groupAgentSessions, sameDirectory, trackTurnStarts, type AgentSession, type AgentSessionGroups } from './sessions.ts';
+import { countGlyph, emptyTurnStartTracker, groupAgentSessions, mergeAgentSessionRecords, sameDirectory, terminalSessionOutcome, trackTurnStarts, type AgentSession, type AgentSessionGroups } from './sessions.ts';
 import { validatePresetSource, type PresetSourceValidation } from './preset-source.ts';
 
 import { setLocale, t } from './i18n.ts';
@@ -189,6 +190,10 @@ let finishedWindowHours = 8;
 let presetEditingEnabled = false;
 /** Last session snapshot as delivered by the host, for regrouping when the window changes. */
 let lastSessionSnapshot: { records: AgentSession[]; projectId: string; directory: string; sessionId: string | null } | null = null;
+/** Direct OpenCode session.list fallback; covers subagent records hidden by host snapshots. */
+let directSubagentRecords: AgentSession[] = [];
+let subagentStatusTimer: ReturnType<typeof setTimeout> | 0 = 0;
+let subagentStatusRequest = 0;
 /** Observed turn starts per session; the SDK has no turn start of its own. */
 let turnStarts = emptyTurnStartTracker();
 /** Model picker state when preset editing is enabled. */
@@ -216,12 +221,38 @@ const regroupSessions = (): void => {
   if (!lastSessionSnapshot) return;
   const now = Date.now();
   turnStarts = trackTurnStarts(turnStarts, lastSessionSnapshot.records, now);
+  const merged = mergeAgentSessionRecords(lastSessionSnapshot.records, directSubagentRecords);
   const next = groupAgentSessions(
-    lastSessionSnapshot.records, lastSessionSnapshot.projectId, lastSessionSnapshot.directory,
+    merged, lastSessionSnapshot.projectId, lastSessionSnapshot.directory,
     now, finishedWindowHours * 60 * 60 * 1000, lastSessionSnapshot.sessionId,
   );
   agentSessions = next;
   if (openAgent !== undefined && !next.has(openAgent)) openAgent = undefined;
+};
+
+const refreshDirectSubagentStatus = async (): Promise<void> => {
+  const request = ++subagentStatusRequest;
+  try {
+    const result = await host.serviceRequest({ method: 'GET', path: '/subagent-status' });
+    if (request !== subagentStatusRequest) return;
+    if (result.status !== 200) throw new Error(`HTTP ${result.status}`);
+    const answer = JSON.parse(result.body) as { ok?: boolean; sessions?: unknown };
+    if (!answer.ok || !Array.isArray(answer.sessions)) return;
+    directSubagentRecords = answer.sessions.filter((entry): entry is AgentSession => (
+      typeof entry === 'object'
+      && entry !== null
+      && typeof (entry as AgentSession).id === 'string'
+      && typeof (entry as AgentSession).agent === 'string'
+    )) as AgentSession[];
+    if (lastSessionSnapshot) regroupSessions();
+  } catch {
+    // Host snapshot remains the fallback when the direct session query is unavailable.
+  } finally {
+    if (request === subagentStatusRequest) {
+      if (subagentStatusTimer) clearTimeout(subagentStatusTimer);
+      subagentStatusTimer = setTimeout(() => { void refreshDirectSubagentStatus(); }, 2000);
+    }
+  }
 };
 /** Current OpenCode session, for optional model switching after a preset change. */
 let currentSessionId: string | null = null;
@@ -456,7 +487,7 @@ const savePresetEditor = async (): Promise<void> => {
     await host.writeFile(editor.path, editor.content);
     editor.original = editor.content;
     await loadAndPaint();
-    await announceSaved(t('presetEditorSaved', editor.presetName), editor.presetName === activePresetName());
+    await announceSaved(t('presetEditorSaved', editor.presetName), editor.presetName === activePresetName(), true);
     requestAnimationFrame(() => root.querySelector<HTMLElement>('.edit-preset-btn')?.focus());
   } catch (error) {
     if (screen.kind !== 'editor') return;
@@ -764,8 +795,9 @@ type SessionLineTone = 'warning' | 'info' | 'error' | 'success' | 'unknown';
 /** Status of one session row, mirroring the OpenChamber Work Status mapping. */
 const sessionLineStatus = (session: AgentSession, done: boolean): { glyph: string; tone: SessionLineTone; label: string } => {
   if (done) {
-    if (session.outcome === 'failed') return { glyph: '×', tone: 'error', label: t('sessionFailed') };
-    if (session.outcome === 'completed') return { glyph: '✓', tone: 'success', label: t('sessionDone') };
+    const terminal = terminalSessionOutcome(session);
+    if (terminal === 'failed') return { glyph: '×', tone: 'error', label: t('sessionFailed') };
+    if (terminal === 'completed') return { glyph: '✓', tone: 'success', label: t('sessionDone') };
     return { glyph: '◷', tone: 'unknown', label: '' };
   }
   switch (session.activity) {
@@ -2159,10 +2191,12 @@ const paintReady = (panel: HTMLElement, model: ReadyModel): void => {
   if (notice) paintBanner(panel, notice);
 
   const agents = element('div', 'agents');
-  if (model.view.agents.length === 0) {
+  const marketplaceAgents = marketplaceAgentsForPanel(model.view);
+  if (model.view.agents.length === 0 && marketplaceAgents.length === 0) {
     agents.append(element('div', 'agents-empty', t('noAgentsConfigured')));
   } else {
     for (const agent of model.view.agents) agents.append(agentRow(agent, presetEditingEnabled, (a) => openAgentEditor(a, model)));
+    for (const agent of marketplaceAgents) agents.append(agentRow(agent, presetEditingEnabled, (a) => openAgentEditor(a, model)));
   }
   panel.append(agents);
 
@@ -2348,11 +2382,12 @@ const watchSessions = (currentDirectory: string | null): void => {
     try {
       const unsubscribe = await host.onSessions(projectId, (snapshot) => {
         if (token !== sessionsToken || subscription !== subscriptionToken || subscribedProject !== projectId || snapshot.projectId !== projectId) return;
-        const records = snapshot.sessions.filter((session) => session.projectId === projectId);
-        lastSessionSnapshot = { records: records as AgentSession[], projectId, directory: currentDirectory, sessionId: currentSessionId };
+        const hostRecords = snapshot.sessions.filter((session) => session.projectId === projectId);
+        const records = mergeAgentSessionRecords(hostRecords as AgentSession[], directSubagentRecords);
+        lastSessionSnapshot = { records, projectId, directory: currentDirectory, sessionId: currentSessionId };
         const now = Date.now();
-        turnStarts = trackTurnStarts(turnStarts, records as AgentSession[], now);
-        const next = groupAgentSessions(records as AgentSession[], projectId, currentDirectory, now, finishedWindowHours * 60 * 60 * 1000, currentSessionId);
+        turnStarts = trackTurnStarts(turnStarts, records, now);
+        const next = groupAgentSessions(records, projectId, currentDirectory, now, finishedWindowHours * 60 * 60 * 1000, currentSessionId);
         // Avoid stealing focus on unchanged host updates.
         const signature = (groups: Map<string, AgentSessionGroups>): string => JSON.stringify([...groups].map(([name, entries]) => [
           name,
@@ -2371,6 +2406,7 @@ const watchSessions = (currentDirectory: string | null): void => {
       });
       if (token !== sessionsToken || subscription !== subscriptionToken || subscribedProject !== projectId) unsubscribe();
       else stopSessions = unsubscribe;
+      void refreshDirectSubagentStatus();
     } catch {
       if (token === sessionsToken && subscription === subscriptionToken && subscribedProject === projectId) subscribedProject = null;
     }
@@ -2617,7 +2653,7 @@ const saveAgentEditor = async (): Promise<void> => {
     await host.writeFile(path, next);
     closeAgentEditor();
     await loadAndPaint();
-    await announceSaved(t('editorSaved', editor.agent), editor.agent === 'orchestrator');
+    await announceSaved(t('editorSaved', editor.agent), editor.agent === 'orchestrator', true);
   } catch (error) {
     notice = { tone: 'error', title: t('editorNotSaved'), body: errorText(error) };
     paint();
@@ -2647,7 +2683,7 @@ const removeAgentFromTarget = async (): Promise<void> => {
     await host.writeFile(path, next);
     closeAgentEditor();
     await loadAndPaint();
-    await announceSaved(t('editorRemoved', editor.agent), editor.agent === 'orchestrator');
+    await announceSaved(t('editorRemoved', editor.agent), editor.agent === 'orchestrator', true);
   } catch (error) {
     notice = { tone: 'error', title: t('editorNotSaved'), body: errorText(error) };
     paint();
@@ -2785,12 +2821,15 @@ const serviceJson = async (method: 'GET' | 'POST', path: string, body?: unknown)
 
 /**
  * Tells the user a config write landed. OpenCode v1, or a host whose version
- * could not be read, keeps the restart notice. On v2 nothing is asked:
- * subagents follow the file live, and when the orchestrator may have changed
- * the config is reloaded and the open session moves onto the orchestrator
- * agent with the preset's model and effort, which is what the model picker shows.
+ * could not be read, keeps the restart notice. On v2 every model/variant profile
+ * edit reloads the config; only an orchestrator change also moves the open
+ * session onto the orchestrator agent.
  */
-const announceSaved = async (title: string, orchestratorChanged: boolean): Promise<void> => {
+const announceSaved = async (
+  title: string,
+  orchestratorChanged: boolean,
+  reloadProfile = orchestratorChanged,
+): Promise<void> => {
   const info = await ensureOpenCodeInfo();
   if (!supportsLiveReload(info)) {
     notice = { tone: 'warning', title, body: restartHint(), restart: true };
@@ -2798,7 +2837,7 @@ const announceSaved = async (title: string, orchestratorChanged: boolean): Promi
     autoDismissNotice(15000);
     return;
   }
-  if (!orchestratorChanged) {
+  if (!reloadProfile) {
     notice = { tone: 'success', title, body: t('liveApplied') };
     paint();
     autoDismissNotice(8000);
@@ -2815,24 +2854,26 @@ const announceSaved = async (title: string, orchestratorChanged: boolean): Promi
     tone = 'warning';
     lines.push(t('reloadFailed', errorText(error)));
   }
-  const target = activeOrchestratorTarget();
-  const sessionId = currentSessionId;
-  if (target && sessionId) {
-    try {
-      await serviceJson('POST', '/switch-session', {
-        sessionId,
-        agent: target.agent,
-        model: `${target.providerID}/${target.id}`,
-        variant: target.variant ?? '',
-      });
-      currentSessionAgent = target.agent;
-      lines.push(t('sessionSwitched', targetLabel(target)));
-    } catch (error) {
-      tone = 'warning';
-      lines.push(t('sessionSwitchFailed', errorText(error)));
+  if (orchestratorChanged) {
+    const target = activeOrchestratorTarget();
+    const sessionId = currentSessionId;
+    if (target && sessionId) {
+      try {
+        await serviceJson('POST', '/switch-session', {
+          sessionId,
+          agent: target.agent,
+          model: `${target.providerID}/${target.id}`,
+          variant: target.variant ?? '',
+        });
+        currentSessionAgent = target.agent;
+        lines.push(t('sessionSwitched', targetLabel(target)));
+      } catch (error) {
+        tone = 'warning';
+        lines.push(t('sessionSwitchFailed', errorText(error)));
+      }
+    } else if (target) {
+      lines.push(t('noSessionToSwitch'));
     }
-  } else if (target) {
-    lines.push(t('noSessionToSwitch'));
   }
   notice = { tone, title, body: lines.join(' ') };
   paint();

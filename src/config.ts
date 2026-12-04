@@ -44,7 +44,7 @@ export type PresetAgent = {
   variant?: string;
   /** The agent takes its model from the session or the orchestrator instead. */
   inheritModelFrom?: 'session' | 'orchestrator';
-  /** The value comes from the root `agents` map, which sits above the preset. */
+  /** The value comes from the root `agents` map. */
   source?: 'root';
   /** The remaining per-agent keys the editor shows; undefined when unset. */
   temperature?: number;
@@ -123,6 +123,8 @@ export type PresetView = {
   /** Presets that cannot be resolved (cycle, missing parent), by preset name. */
   errors: Record<string, string>;
   agents: PresetAgent[];
+  /** Resolved marketplace package IDs activated by the active preset. */
+  marketplaceAgents: string[];
   activePath: string;
   /** Names defined by each layer, for the scope selector. */
   globalNames: string[];
@@ -149,6 +151,34 @@ const nonEmptyString = (value: unknown): string | null => {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return trimmed.length > 0 ? trimmed : null;
+};
+
+/** Derives the runtime agent name from a marketplace package ID. */
+export const marketplaceAgentName = (packageId: string): string => {
+  const full = packageId.trim();
+  if (!full) return full;
+  const parts = full.split('/');
+  if (parts.length !== 2) return full;
+  const publisher = parts[0]?.trim() ?? '';
+  const packageName = parts[1]?.trim() ?? '';
+  return publisher && packageName ? packageName : full;
+};
+
+/** Converts marketplace activations into ordinary, editable panel agent rows. */
+export const marketplaceAgentsForPanel = (view: PresetView): PresetAgent[] => {
+  const normalNames = new Set(view.agents.map((agent) => agent.agent));
+  const seen = new Set<string>();
+  const result: PresetAgent[] = [];
+  for (const packageId of view.marketplaceAgents) {
+    const runtimeName = marketplaceAgentName(packageId);
+    if (!runtimeName || normalNames.has(runtimeName) || seen.has(runtimeName)) continue;
+    seen.add(runtimeName);
+    result.push({
+      agent: runtimeName,
+      models: [],
+    });
+  }
+  return result;
 };
 
 /**
@@ -431,10 +461,12 @@ export const resolvePresetView = (
   const effective: Record<string, PresetAgent[]> = {};
   const parents: Record<string, string | null> = {};
   const errors: Record<string, string> = {};
+  const marketplaceAgents: Record<string, string[]> = {};
   for (const name of names) {
     try {
       const definition = resolvePresetDefinition(name, merged);
       parents[name] = definition.extends ?? null;
+      marketplaceAgents[name] = definition.marketplace?.agents ?? [];
       presets[name] = agentsOfOverrideMap(definition.agents);
       effective[name] = agentsOfOverrideMap(
         mergeAgentOverrides(definition.agents, rootOverrides),
@@ -443,6 +475,7 @@ export const resolvePresetView = (
     } catch (error) {
       presets[name] = [];
       effective[name] = [];
+      marketplaceAgents[name] = [];
       parents[name] = null;
       errors[name] = error instanceof PresetResolutionError || error instanceof Error
         ? error.message
@@ -462,6 +495,7 @@ export const resolvePresetView = (
       parents,
       errors,
       agents: effective[activeName] ?? [],
+      marketplaceAgents: marketplaceAgents[activeName] ?? [],
       activePath: projectPreset ? (project?.path ?? global.path) : global.path,
       globalNames,
       projectNames,

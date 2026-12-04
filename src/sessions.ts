@@ -85,6 +85,20 @@ export const isTurnRunning = (session: AgentSession): boolean => (
 );
 
 /**
+ * Terminal turn outcome. Older or partial host snapshots may omit `outcome`
+ * for a session that is already idle; for subagent status, idle is the
+ * completed state that we can observe safely. Unknown/running sessions remain
+ * unclassified so they keep their live status.
+ */
+export const terminalSessionOutcome = (
+  session: AgentSession,
+): 'completed' | 'failed' | null => {
+  if (session.outcome === 'completed' || session.outcome === 'failed') return session.outcome;
+  if (session.outcome == null && session.activity === 'idle') return 'completed';
+  return null;
+};
+
+/**
  * Client-side turn anchors. The SDK exposes no turn start, so the panel can
  * only time a turn it saw begin. `null` marks a turn that was already running
  * when observation started: its age is unknown and must not be guessed.
@@ -203,6 +217,17 @@ export const groupAgentSessions = (
     entry.recent.sort((a, b) => b.updatedAt - a.updatedAt);
   }
   return groups;
+};
+
+/** Merge host snapshot records with direct OpenCode session-list fallback. */
+export const mergeAgentSessionRecords = (
+  hostRecords: readonly AgentSession[],
+  directRecords: readonly AgentSession[],
+): AgentSession[] => {
+  const byId = new Map<string, AgentSession>();
+  for (const record of hostRecords) byId.set(record.id, record);
+  for (const record of directRecords) byId.set(record.id, record);
+  return [...byId.values()];
 };
 
 export const groupActiveSessions = (
