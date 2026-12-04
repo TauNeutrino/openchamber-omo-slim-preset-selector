@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ACTIVE_STALE_MS, buildSessionTree, emptyTurnStartTracker, groupActiveSessions, sameDirectory, trackTurnStarts, type AgentSession } from '../src/sessions.ts';
+import { ACTIVE_STALE_MS, buildSessionTree, emptyTurnStartTracker, groupActiveSessions, mergeAgentSessionRecords, sameDirectory, terminalSessionOutcome, trackTurnStarts, type AgentSession } from '../src/sessions.ts';
 
 /** Test base time; relative timestamps keep the staleness cases exact. */
 const NOW = Date.now();
@@ -23,6 +23,23 @@ test('groups only active, unarchived subagents in the current project and direct
   assert.deepEqual([...grouped].map(([agent, entries]) => [agent, entries.map((entry) => entry.id)]), [
     ['fixer', ['s1', 's2', 's3']], ['designer', ['s4']],
   ]);
+});
+
+test('direct OpenCode session-list records override stale host snapshot records', () => {
+  const host = session({ id: 'child', agent: undefined, activity: 'running', outcome: null });
+  const direct = session({ id: 'child', agent: 'fixer', activity: 'idle', outcome: 'completed' });
+  const merged = mergeAgentSessionRecords([host], [direct]);
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].agent, 'fixer');
+  assert.equal(merged[0].activity, 'idle');
+  assert.equal(merged[0].outcome, 'completed');
+});
+
+test('idle subagents with unknown turn outcome are treated as completed', () => {
+  assert.equal(terminalSessionOutcome(session({ activity: 'idle', outcome: null })), 'completed');
+  assert.equal(terminalSessionOutcome(session({ activity: 'idle', outcome: 'completed' })), 'completed');
+  assert.equal(terminalSessionOutcome(session({ activity: 'idle', outcome: 'failed' })), 'failed');
+  assert.equal(terminalSessionOutcome(session({ activity: 'unknown', outcome: null })), null);
 });
 
 test('active sessions without an agent produce no groups', () => {

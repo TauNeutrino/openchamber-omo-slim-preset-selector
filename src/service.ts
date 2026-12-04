@@ -187,6 +187,88 @@ const getCatalog = async (force: boolean): Promise<Exclude<Cache, null>> => {
   return inflight;
 };
 
+const SUBAGENT_STATUS_CACHE_MS = 1000;
+type SubagentStatusCache = { sessions: Record<string, unknown>[]; checkedAt: number } | null;
+let subagentStatusCache: SubagentStatusCache = null;
+let subagentStatusInflight: Promise<SubagentStatusCache> | null = null;
+
+/**
+ * The host workspace snapshot may hide subagent sessions. OpenCode's own
+ * session.list operation retains parentID and agent, so it is the fallback
+ * source for live and finished subagent status.
+ */
+const refreshSubagentStatus = async (): Promise<SubagentStatusCache> => {
+  if (subagentStatusInflight) return subagentStatusInflight;
+  subagentStatusInflight = (async () => {
+    const stdout = await runCli(['api', 'session.list']);
+    const parsed = JSON.parse(stdout) as unknown;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : (typeof parsed === 'object' && parsed !== null && Array.isArray((parsed as { data?: unknown }).data)
+        ? (parsed as { data: unknown[] }).data
+        : []);
+    const sessions: Record<string, unknown>[] = [];
+    for (const row of rows) {
+      if (typeof row !== 'object' || row === null) continue;
+      const entry = row as Record<string, unknown>;
+      const id = typeof entry.id === 'string' ? entry.id : null;
+      const parentId = typeof entry.parentID === 'string' ? entry.parentID : null;
+      const agent = typeof entry.agent === 'string' ? entry.agent.trim() : '';
+      if (!id || !parentId || !agent) continue;
+      const projectId = typeof entry.projectID === 'string' ? entry.projectID : '';
+      const location = typeof entry.location === 'object' && entry.location !== null
+        ? entry.location as Record<string, unknown>
+        : null;
+      const directory = typeof location?.directory === 'string' ? location.directory : '';
+      const time = typeof entry.time === 'object' && entry.time !== null
+        ? entry.time as Record<string, unknown>
+        : null;
+      const updated = typeof time?.updated === 'number'
+        ? time.updated
+        : typeof time?.idle === 'number'
+          ? time.idle
+          : typeof time?.busy === 'number'
+            ? time.busy
+            : 0;
+      const created = typeof time?.created === 'number' ? time.created : updated;
+      const busy = typeof time?.busy === 'number' ? time.busy : 0;
+      const idle = typeof time?.idle === 'number' ? time.idle : 0;
+      const rawOutcome = typeof entry.outcome === 'string' ? entry.outcome : null;
+      const outcome = rawOutcome === 'succeeded'
+        ? 'completed'
+        : rawOutcome === 'failed' || rawOutcome === 'interrupted'
+          ? 'failed'
+          : null;
+      const activity = outcome === null && busy > idle ? 'running' : 'idle';
+      sessions.push({
+        id,
+        title: typeof entry.title === 'string' ? entry.title : '',
+        projectId,
+        directory,
+        parentId,
+        createdAt: created,
+        updatedAt: updated,
+        archivedAt: null,
+        worktree: null,
+        activity,
+        outcome,
+        items: [],
+        agent,
+      });
+    }
+    subagentStatusCache = { sessions, checkedAt: Date.now() };
+    return subagentStatusCache;
+  })().finally(() => { subagentStatusInflight = null; });
+  return subagentStatusInflight;
+};
+
+const getSubagentStatus = async (): Promise<SubagentStatusCache> => {
+  if (subagentStatusCache && Date.now() - subagentStatusCache.checkedAt < SUBAGENT_STATUS_CACHE_MS) {
+    return subagentStatusCache;
+  }
+  return refreshSubagentStatus();
+};
+
 const send = (res: http.ServerResponse, status: number, body: unknown): void => {
   const payload = JSON.stringify(body);
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -422,6 +504,11 @@ const server = http.createServer(async (req, res) => {
       const force = url.searchParams.get('refresh') === 'true';
       const { catalog, checkedAt, variants } = await getCatalog(force);
       send(res, 200, { ok: true, catalog, checkedAt, variants, source: 'opencode models' });
+      return;
+    }
+    if (url.pathname === '/subagent-status') {
+      const status = await getSubagentStatus();
+      send(res, 200, { ok: true, sessions: status?.sessions ?? [], checkedAt: status?.checkedAt ?? null });
       return;
     }
     if (url.pathname === '/restart-opencode' && req.method === 'POST') {
